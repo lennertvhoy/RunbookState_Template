@@ -184,3 +184,39 @@ def test_fault_frozen_repo_file_modification_rejected(tmp_path: Path):
     assert rc == 1
     assert res["verdict"] == "DENY"
     assert any(v["code"] == "FROZEN_FILE_TOUCHED" for v in res["violations"])
+
+
+def test_fault_expired_override_receipt_rejected(tmp_path: Path):
+    repo = _copy_repo(tmp_path)
+    proposed = repo / "expired_override.yaml"
+    proposed.write_text(
+        yaml.safe_dump(
+            {
+                "id": "chg-2026-997",
+                "service_id": "payments-api",
+                "status": "planned",
+                "blast_radius": "region",
+                "approval_ref": "CAB-2026-202",
+                "pre_check": "curl -fsS https://payments.internal/healthz",
+                "health_check": "curl -fsS https://payments.internal/healthz",
+                "post_check": "curl -fsS https://payments.internal/readyz",
+                "rollback": "kubectl rollout undo deployment/payments-api -n prod",
+                "backup_step": "pg_dump payments_prod > /var/backups/payments.dump",
+                "canary_or_dry_run": "kubectl apply --dry-run=server -f deploy.yaml",
+                "override_receipt": {
+                    "approver": "oncall-lead",
+                    "ticket": "EMG-405",
+                    "reason": "Expired emergency hotfix",
+                    "expires_at": "2020-01-01T00:00:00Z",
+                },
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+
+    rc, res = _run_gate(repo, "--change-file", str(proposed))
+    assert rc == 1
+    codes = {v["code"] for v in res["violations"]}
+    assert "FREEZE_WINDOW_ACTIVE" in codes
+    assert "OVERRIDE_EXPIRED" in codes

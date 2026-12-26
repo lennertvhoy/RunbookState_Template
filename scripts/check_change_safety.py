@@ -13,6 +13,7 @@ Prints a machine-readable JSON verdict and exits 0 on ALLOW, 1 on DENY.
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 import json
 import sys
 from pathlib import Path
@@ -30,7 +31,27 @@ from verify_runbook import (  # noqa: E402
     VALID_BLAST_RADII,
     _is_nonempty_real_command,
     _is_nonempty_real_text,
+    _parse_utc_timestamp,
     _validate_override_receipt,
+)
+
+# Canonical fail-closed violation codes shared across RunbookState gates.
+CANONICAL_VIOLATION_CODES: tuple[str, ...] = (
+    "SERVICE_MISMATCH",
+    "INVALID_TIER",
+    "INVALID_BLAST_RADIUS",
+    "FREEZE_WINDOW_ACTIVE",
+    "FREEZE_LOCK_VIOLATION",
+    "MISSING_OVERRIDE_RECEIPT",
+    "OVERRIDE_EXPIRED",
+    "MISSING_APPROVAL_REF",
+    "MISSING_PRE_CHECK",
+    "MISSING_HEALTH_CHECK",
+    "MISSING_POST_CHECK",
+    "MISSING_ROLLBACK",
+    "CRITICAL_REQUIRES_BACKUP",
+    "CRITICAL_REQUIRES_CANARY",
+    "FROZEN_FILE_TOUCHED",
 )
 
 
@@ -115,24 +136,45 @@ def evaluate_change_safety(
         if blast not in VALID_BLAST_RADII:
             violations.append({"code": "INVALID_BLAST_RADIUS", "change_id": cid, "message": f"Invalid blast_radius `{blast}`."})
 
-        # 1. Service freeze lock gate
+        # 1. Service freeze lock gate (including UTC override_receipt expiry check)
         if svc.get("frozen") is True:
-            ok_rec, rec_msg = _validate_override_receipt(chg.get("override_receipt"))
-            if not ok_rec:
+            receipt = chg.get("override_receipt")
+            ok_rec, rec_msg = _validate_override_receipt(receipt)
+            expired = False
+            if ok_rec and isinstance(receipt, dict) and receipt.get("expires_at") is not None:
+                exp_dt = _parse_utc_timestamp(receipt.get("expires_at"))
+                if exp_dt is not None and exp_dt < datetime.now(timezone.utc):
+                    expired = True
+            if not ok_rec or expired:
                 violations.append(
                     {
                         "code": "FREEZE_LOCK_VIOLATION",
                         "change_id": cid,
-                        "message": f"Service `{sid}` is frozen ({svc.get('freeze_reason') or 'freeze active'}); {rec_msg}.",
+                        "message": f"Service `{sid}` is frozen ({svc.get('freeze_reason') or 'freeze active'}); {rec_msg or 'override_receipt expired'}.",
                     }
                 )
+                violations.append(
+                    {
+                        "code": "FREEZE_WINDOW_ACTIVE",
+                        "change_id": cid,
+                        "message": f"Service `{sid}` is inside an active freeze window.",
+                    }
+                )
+                if expired:
+                    violations.append(
+                        {
+                            "code": "OVERRIDE_EXPIRED",
+                            "change_id": cid,
+                            "message": f"Change `{cid}` override_receipt expired at `{receipt.get('expires_at')}`.",
+                        }
+                    )
 
         # 2. Mandatory rollback + checks for every proposed change
         for field in ("pre_check", "health_check", "post_check", "rollback"):
             if not _is_nonempty_real_command(chg.get(field)):
                 violations.append(
                     {
-                        "code": "MISSING_REQUIRED_COMMAND",
+                        "code": f"MISSING_{field.upper()}",
                         "change_id": cid,
                         "message": f"Change `{cid}` requires concrete non-placeholder `{field}`.",
                     }
