@@ -13,10 +13,10 @@ Prints a machine-readable JSON verdict and exits 0 on ALLOW, 1 on DENY.
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timezone
 import json
+import posixpath
 import sys
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 import yaml
@@ -29,10 +29,11 @@ from verify_runbook import (  # noqa: E402
     ACTIVE_CHANGE_STATUSES,
     HIGH_BLAST_RADII,
     VALID_BLAST_RADII,
+    VALID_CHANGE_STATUSES,
+    VALID_TIERS,
     _is_nonempty_real_command,
     _is_nonempty_real_text,
-    _parse_utc_timestamp,
-    _validate_override_receipt,
+    _override_receipt_error,
 )
 
 # Canonical fail-closed violation codes shared across RunbookState gates.
@@ -56,7 +57,28 @@ CANONICAL_VIOLATION_CODES: tuple[str, ...] = (
 
 
 def _normalize_rel(path_str: str) -> str:
-    return path_str.strip().replace("\\", "/").lstrip("./")
+    return posixpath.normpath(path_str.strip().replace("\\", "/"))
+
+
+def _valid_paths(paths: Any) -> bool:
+    if not isinstance(paths, list):
+        return False
+    for path in paths:
+        if not isinstance(path, str):
+            return False
+        rel = _normalize_rel(path)
+        if rel in (".", "..") or rel.startswith(("/", "../")) or PureWindowsPath(rel).drive:
+            return False
+    return True
+
+
+def _deny(code: str, message: str) -> dict[str, Any]:
+    return {
+        "verdict": "DENY",
+        "checked_changes": [],
+        "violations": [{"code": code, "change_id": "*", "message": message}],
+        "summary": {"checked": 0, "violations": 1},
+    }
 
 
 def evaluate_change_safety(
@@ -70,58 +92,63 @@ def evaluate_change_safety(
 
     services_path = root / "state" / "services.yaml"
     state_path = root / "STATE.yaml"
+    changes_path = change_file if change_file is not None else root / "state" / "changes.yaml"
     if not services_path.is_file():
-        return {
-            "verdict": "DENY",
-            "checked_changes": [],
-            "violations": [{"code": "MISSING_SERVICES", "change_id": "*", "message": "state/services.yaml not found."}],
-            "summary": {"checked": 0, "violations": 1},
-        }
+        return _deny("MISSING_SERVICES", "state/services.yaml not found.")
+    if not state_path.is_file():
+        return _deny("MISSING_STATE", "STATE.yaml not found.")
+    if not changes_path.is_file():
+        return _deny("MISSING_CHANGE_FILE" if change_file else "MISSING_CHANGES", f"Missing {changes_path}.")
+    try:
+        services_doc = yaml.safe_load(services_path.read_text(encoding="utf-8"))
+        state_doc = yaml.safe_load(state_path.read_text(encoding="utf-8"))
+        raw = yaml.safe_load(changes_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, yaml.YAMLError):
+        return _deny("INVALID_YAML", "Could not read the service, state or change files.")
 
-    services_doc = yaml.safe_load(services_path.read_text(encoding="utf-8")) or {}
+    services = services_doc.get("services") if isinstance(services_doc, dict) else None
+    if not isinstance(services, list) or not services:
+        return _deny("INVALID_SERVICES", "Expected a non-empty list of services.")
     services_by_id: dict[str, dict[str, Any]] = {}
-    for svc in services_doc.get("services", []):
-        if isinstance(svc, dict) and isinstance(svc.get("id"), str):
-            services_by_id[svc["id"]] = svc
+    for svc in services:
+        if (
+            not isinstance(svc, dict) or not _is_nonempty_real_text(svc.get("id"))
+            or svc["id"] in services_by_id or not isinstance(svc.get("frozen"), bool)
+        ):
+            return _deny("INVALID_SERVICE", "Check service IDs and freeze flags.")
+        if not isinstance(svc.get("tier"), str) or svc["tier"] not in VALID_TIERS:
+            return _deny("INVALID_TIER", f"Invalid tier for service `{svc['id']}`.")
+        services_by_id[svc["id"]] = svc
 
-    frozen_repo_files: set[str] = set()
-    if state_path.is_file():
-        state_doc = yaml.safe_load(state_path.read_text(encoding="utf-8")) or {}
-        for rel in state_doc.get("frozen_files", []) or []:
-            if isinstance(rel, str) and rel.strip():
-                frozen_repo_files.add(_normalize_rel(rel))
+    if not isinstance(state_doc, dict) or not _valid_paths(state_doc.get("frozen_files")):
+        return _deny("INVALID_STATE", "STATE.yaml must list frozen files as relative paths.")
+    frozen_repo_files = {_normalize_rel(rel) for rel in state_doc["frozen_files"]}
 
-    # Load candidate change records
-    candidates: list[dict[str, Any]] = []
-    if change_file is not None:
-        if not change_file.is_file():
-            violations.append({"code": "MISSING_CHANGE_FILE", "change_id": "*", "message": f"Change file not found: {change_file}"})
-        else:
-            raw = yaml.safe_load(change_file.read_text(encoding="utf-8"))
-            if isinstance(raw, dict) and isinstance(raw.get("changes"), list):
-                candidates = [c for c in raw["changes"] if isinstance(c, dict)]
-            elif isinstance(raw, dict):
-                candidates = [raw]
-            elif isinstance(raw, list):
-                candidates = [c for c in raw if isinstance(c, dict)]
-            else:
-                violations.append({"code": "INVALID_CHANGE_YAML", "change_id": "*", "message": "Proposed change YAML must be a mapping or list of mappings."})
+    # Validate the entire input before filtering. Dropping bad rows can approve an empty proposal.
+    if isinstance(raw, dict) and "changes" in raw:
+        candidates = raw["changes"]
+    elif change_file is not None:
+        candidates = [raw] if isinstance(raw, dict) else raw
     else:
-        changes_path = root / "state" / "changes.yaml"
-        if not changes_path.is_file():
-            violations.append({"code": "MISSING_CHANGES", "change_id": "*", "message": "state/changes.yaml not found."})
+        return _deny("INVALID_CHANGES", "Expected a changes list in state/changes.yaml.")
+    if not isinstance(candidates, list) or not all(isinstance(c, dict) for c in candidates):
+        return _deny("INVALID_CHANGE_YAML", "Expected a change record or a list of change records.")
+    if change_file is not None and not candidates:
+        return _deny("INVALID_CHANGE_YAML", "A proposal must include at least one change.")
+    if change_file is None:
+        if any(not isinstance(c.get("status"), str) or c["status"] not in VALID_CHANGE_STATUSES for c in candidates):
+            return _deny("INVALID_CHANGE_STATUS", "Every recorded change needs a recognized status.")
+        if change_id:
+            candidates = [c for c in candidates if c.get("id") == change_id]
+            if not candidates:
+                return _deny("CHANGE_NOT_FOUND", f"Change `{change_id}` not found in state/changes.yaml.")
         else:
-            raw = yaml.safe_load(changes_path.read_text(encoding="utf-8")) or {}
-            all_changes = [c for c in (raw.get("changes") or []) if isinstance(c, dict)]
-            if change_id:
-                candidates = [c for c in all_changes if c.get("id") == change_id]
-                if not candidates:
-                    violations.append({"code": "CHANGE_NOT_FOUND", "change_id": change_id, "message": f"Change `{change_id}` not found in state/changes.yaml."})
-            else:
-                candidates = [c for c in all_changes if c.get("status") in ACTIVE_CHANGE_STATUSES]
+            candidates = [c for c in candidates if c["status"] in ACTIVE_CHANGE_STATUSES]
 
     checked_ids: list[str] = []
-    cli_touched = [_normalize_rel(p) for p in (touched_files or []) if p.strip()]
+    if not _valid_paths(touched_files or []):
+        return _deny("INVALID_TOUCHED_FILES", "Expected repository-relative paths for --touched-file.")
+    cli_touched = [_normalize_rel(p) for p in (touched_files or [])]
 
     for chg in candidates:
         cid = str(chg.get("id") or "<unnamed>")
@@ -129,45 +156,29 @@ def evaluate_change_safety(
         sid = chg.get("service_id")
         svc = services_by_id.get(sid) if isinstance(sid, str) else None
         if svc is None:
-            violations.append({"code": "UNKNOWN_SERVICE", "change_id": cid, "message": f"Target service `{sid}` is not registered in state/services.yaml."})
+            violations.append({"code": "SERVICE_MISMATCH", "change_id": cid, "message": f"Target service `{sid}` is not registered in state/services.yaml."})
             continue
 
         blast = chg.get("blast_radius")
-        if blast not in VALID_BLAST_RADII:
+        if not isinstance(blast, str) or blast not in VALID_BLAST_RADII:
             violations.append({"code": "INVALID_BLAST_RADIUS", "change_id": cid, "message": f"Invalid blast_radius `{blast}`."})
 
         # 1. Service freeze lock gate (including UTC override_receipt expiry check)
         if svc.get("frozen") is True:
-            receipt = chg.get("override_receipt")
-            ok_rec, rec_msg = _validate_override_receipt(receipt)
-            expired = False
-            if ok_rec and isinstance(receipt, dict) and receipt.get("expires_at") is not None:
-                exp_dt = _parse_utc_timestamp(receipt.get("expires_at"))
-                if exp_dt is not None and exp_dt < datetime.now(timezone.utc):
-                    expired = True
-            if not ok_rec or expired:
-                violations.append(
-                    {
-                        "code": "FREEZE_LOCK_VIOLATION",
-                        "change_id": cid,
-                        "message": f"Service `{sid}` is frozen ({svc.get('freeze_reason') or 'freeze active'}); {rec_msg or 'override_receipt expired'}.",
-                    }
-                )
-                violations.append(
-                    {
-                        "code": "FREEZE_WINDOW_ACTIVE",
-                        "change_id": cid,
-                        "message": f"Service `{sid}` is inside an active freeze window.",
-                    }
-                )
-                if expired:
-                    violations.append(
-                        {
-                            "code": "OVERRIDE_EXPIRED",
-                            "change_id": cid,
-                            "message": f"Change `{cid}` override_receipt expired at `{receipt.get('expires_at')}`.",
-                        }
-                    )
+            code, reason = _override_receipt_error(chg.get("override_receipt"))
+            if code:
+                violations.append({
+                    "code": "FREEZE_LOCK_VIOLATION",
+                    "change_id": cid,
+                    "message": f"Service `{sid}` is frozen ({svc.get('freeze_reason') or 'freeze active'}). {reason}.",
+                })
+                violations.append({
+                    "code": "FREEZE_WINDOW_ACTIVE",
+                    "change_id": cid,
+                    "message": f"Service `{sid}` is marked as frozen.",
+                })
+                if code != "FREEZE_LOCK_VIOLATION":
+                    violations.append({"code": code, "change_id": cid, "message": f"Change `{cid}` {reason}."})
 
         # 2. Mandatory rollback + checks for every proposed change
         for field in ("pre_check", "health_check", "post_check", "rollback"):
@@ -183,7 +194,7 @@ def evaluate_change_safety(
             violations.append({"code": "MISSING_APPROVAL_REF", "change_id": cid, "message": f"Change `{cid}` requires non-empty `approval_ref`."})
 
         # 3. Critical service / high blast-radius gate
-        is_critical = svc.get("tier") == "critical" or blast in HIGH_BLAST_RADII
+        is_critical = svc.get("tier") == "critical" or (isinstance(blast, str) and blast in HIGH_BLAST_RADII)
         if is_critical:
             if not _is_nonempty_real_command(chg.get("backup_step")):
                 violations.append(
@@ -203,7 +214,11 @@ def evaluate_change_safety(
                 )
 
         # 4. Frozen repository file gate
-        declared_touched = [_normalize_rel(p) for p in (chg.get("touched_files") or []) if isinstance(p, str)]
+        paths = chg.get("touched_files", [])
+        if not _valid_paths(paths):
+            violations.append({"code": "INVALID_TOUCHED_FILES", "change_id": cid, "message": "Expected a list of relative file paths."})
+            continue
+        declared_touched = [_normalize_rel(p) for p in paths]
         for rel in sorted(set(declared_touched) | set(cli_touched)):
             if rel in frozen_repo_files:
                 violations.append(

@@ -75,20 +75,19 @@ def _is_nonempty_real_text(value: Any) -> bool:
 
 
 def _parse_utc_timestamp(value: Any) -> datetime | None:
-    if not isinstance(value, str):
-        return None
-    raw = value.strip()
-    if not raw:
-        return None
-    if raw.endswith("Z"):
-        raw = raw[:-1] + "+00:00"
+    # PyYAML loads unquoted timestamps as datetime objects.
     try:
-        dt = datetime.fromisoformat(raw)
-    except ValueError:
+        if isinstance(value, datetime):
+            dt = value
+        elif isinstance(value, str):
+            dt = datetime.fromisoformat(value.strip())
+        else:
+            return None
+        if dt.utcoffset() is None:
+            return None
+        return dt.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
         return None
-    if dt.tzinfo is None or dt.utcoffset() is None:
-        return None
-    return dt.astimezone(timezone.utc)
 
 
 def _load_yaml(path: Path, errors: list[dict[str, str]]) -> Any:
@@ -106,16 +105,20 @@ def _load_yaml(path: Path, errors: list[dict[str, str]]) -> Any:
     return data
 
 
-def _validate_override_receipt(receipt: Any) -> tuple[bool, str]:
+def _override_receipt_error(receipt: Any) -> tuple[str | None, str]:
+    """Return a gate code and explanation shared by both checks."""
     if not isinstance(receipt, dict):
-        return False, "override_receipt must be a mapping with approver, ticket, and reason"
+        return "MISSING_OVERRIDE_RECEIPT", "override_receipt must be a mapping with approver, ticket, and reason"
     for field in ("approver", "ticket", "reason"):
         if not _is_nonempty_real_text(receipt.get(field)):
-            return False, f"override_receipt.{field} must be a non-empty, non-placeholder string"
-    if "expires_at" in receipt and receipt["expires_at"] is not None:
-        if _parse_utc_timestamp(receipt["expires_at"]) is None:
-            return False, "override_receipt.expires_at must be a valid timezone-aware UTC ISO-8601 timestamp"
-    return True, ""
+            return "MISSING_OVERRIDE_RECEIPT", f"override_receipt.{field} must be a non-empty, non-placeholder string"
+    if receipt.get("expires_at") is not None:
+        expiry = _parse_utc_timestamp(receipt["expires_at"])
+        if expiry is None:
+            return "FREEZE_LOCK_VIOLATION", "override_receipt.expires_at needs a valid timestamp with a time zone"
+        if expiry <= datetime.now(timezone.utc):
+            return "OVERRIDE_EXPIRED", f"override_receipt expired at {expiry.isoformat()}"
+    return None, ""
 
 
 def scan_secrets(root: Path, errors: list[dict[str, str]]) -> int:
@@ -190,7 +193,7 @@ def verify_runbook(root: Path) -> dict[str, Any]:
                 services_by_id[sid] = svc
 
                 tier = svc.get("tier")
-                if tier not in VALID_TIERS:
+                if not isinstance(tier, str) or tier not in VALID_TIERS:
                     errors.append({"code": "INVALID_TIER", "path": "state/services.yaml", "message": f"Service `{sid}` has invalid tier `{tier}`."})
 
                 if not isinstance(svc.get("frozen"), bool):
@@ -256,7 +259,7 @@ def verify_runbook(root: Path) -> dict[str, Any]:
                     errors.append({"code": "INVALID_CHANGE_STATUS", "path": "state/changes.yaml", "message": f"Change `{cid}` has invalid status `{status}`."})
 
                 blast = chg.get("blast_radius")
-                if blast not in VALID_BLAST_RADII:
+                if not isinstance(blast, str) or blast not in VALID_BLAST_RADII:
                     errors.append({"code": "INVALID_BLAST_RADIUS", "path": "state/changes.yaml", "message": f"Change `{cid}` has invalid blast_radius `{blast}`."})
 
                 if status in ACTIVE_CHANGE_STATUSES:
@@ -280,8 +283,8 @@ def verify_runbook(root: Path) -> dict[str, Any]:
 
                     # Freeze gate: refuse changes touching frozen service without override_receipt
                     if svc.get("frozen") is True:
-                        ok_rec, rec_msg = _validate_override_receipt(chg.get("override_receipt"))
-                        if not ok_rec:
+                        rec_code, rec_msg = _override_receipt_error(chg.get("override_receipt"))
+                        if rec_code:
                             errors.append(
                                 {
                                     "code": "FROZEN_SERVICE_BLOCKED",
@@ -291,7 +294,7 @@ def verify_runbook(root: Path) -> dict[str, Any]:
                             )
 
                     # Blast-radius gate: critical services or region/global blast radius require backup + canary/dry-run
-                    if svc.get("tier") == "critical" or blast in HIGH_BLAST_RADII:
+                    if svc.get("tier") == "critical" or (isinstance(blast, str) and blast in HIGH_BLAST_RADII):
                         if not _is_nonempty_real_command(chg.get("backup_step")):
                             errors.append(
                                 {
