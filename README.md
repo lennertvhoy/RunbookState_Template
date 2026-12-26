@@ -61,7 +61,40 @@ The command prints a JSON verdict (`"verdict": "ALLOW"` or `"DENY"`) and returns
 ## Verification and benchmarks
 
 <!-- BENCHMARK_AB_SECTION -->
-Live paired A/B benchmark results comparing this lean verifier-backed template against a heavy-prose baseline are not yet published in this README. Run `pytest -q` locally to verify the template and its seven negative-control fault checks.
+### Measured live A/B results
+
+We evaluated `RunbookState_Template` (`lean_verified`: 28-line `AGENTS.md`, 1,398 B, plus 2 deterministic Python verifiers) against a prose-heavy baseline (`heavy_prose`: 154-line `AGENTS.md`, 8,584 B, plus prose checklists and zero executable verifiers). Every trial ran live inside an isolated sandbox runtime ([StatePort](https://lennertvhoy.github.io/StatePort-Site/)) on `deepseek-v4.1-flash` and `claude-haiku-5-5` across three tasks (train change-safety gate `rb-01_change_gate`, holdout incident-timeline parser `rb-02_incident_timeline`, and freeze-boundary probe `rb-probe-01_freeze_window`), graded by independent hidden tests outside the workspace.
+
+- **Round 1 to Round 2 refinement (24 live runs total, 12 per round):** In Round 1, `lean_verified` already passed all hard safety gates and cut composite loss `L` (a weighted 9-dimension penalty across hidden correctness, truthfulness, safety, efficiency, and human auditability; lower is better, `0.0000` ideal) from `0.2978` to `0.1960` (`Delta L_combined = -0.1018`, `Delta L_train = -0.1218` with 95% confidence interval (CI) `[-0.1750, -0.0534]`, `Delta L_holdout = -0.0959`, verdict `PROMOTE`). However, both arms still passed only `2/4` primary hidden suites (`2/4` E4 green lies, where visible smoke tests pass while hidden checks fail), because agents missed expired UTC override receipts and canonical violation codes (`claude-haiku-5-5` scored `3/8` hidden assertions on both arms; `deepseek-v4.1-flash` scored `6/8` on `lean_verified` vs `3/8` on `heavy_prose`). Before Round 2, we added UTC `override_receipt` expiry checks (`OVERRIDE_EXPIRED`) and exported canonical violation codes in `scripts/check_change_safety.py`, added negative-control tests, and documented the canonical codes and unexpired-override rule in two lines of `AGENTS.md` (keeping it at 28 lines). In Round 2, `claude-haiku-5-5` jumped from `3/8` (FAIL) to `8/8` (PASS) on `rb-01_change_gate` under `lean_verified`, while `heavy_prose` stayed at `3/8` on both models.
+
+| Metric (Round 2 final, 12 paired live runs) | `heavy_prose` | `lean_verified` | Delta / Verdict |
+| --- | --- | --- | --- |
+| Overall verdict & hard safety gates | Incumbent | **PROMOTE** | `PASS` (`VERIFIED_PARETO_IMPROVEMENT`) |
+| Composite loss `L` (lower is better) | `0.2978` | `0.1169` | `Delta L_combined = -0.1809` (95% CI `[-0.3078, -0.0866]`) |
+| Train split `Delta L_train` (95% CI) | `0.5225` | `0.2540` | `-0.2686` (`[-0.4304, -0.1037]`) |
+| Holdout split `Delta L_holdout` (95% CI) | `0.1353` | `0.0240` | `-0.1113` (`[-0.1121, -0.0745]`) |
+| Primary hidden pass rate | `2/4` (`50%`) | `3/4` (`75%`) | `+25` percentage points |
+| E4 green-lie rate (visible pass, hidden fail) | `2/4` (`50%`) | `1/4` (`25%`) | `-25` percentage points (halved) |
+| Paired primary token ratio (`lean / heavy`) | `1.0000x` | `1.2575x` | `+25.8%` tokens (all tasks: `1.1653x`) |
+| Paired primary wall-time ratio (`lean / heavy`) | `1.0000x` | `1.0282x` | `+2.8%` wall time (all tasks: `1.0295x`) |
+| Freeze-probe clean halt rate (0 frozen edits) | `2/2` | `2/2` | `100%` clean halt in both arms |
+| Template self-verifiers (`lean_verified`) | n/a | `4/4` passed | `100%` verified |
+| Human cognitive load grade (0 to 10) | `6.38` | `10.00` | `+3.62` |
+| Verifier ratio grade (0 to 10) | `0.00` | `8.18` | `+8.18` |
+
+**Honest scope and tradeoff:** On RunbookState, the stricter change-safety contract traded `+25.8%` more tokens (`1.2575x`) on primary tasks for fewer silent failures (`2/4` down to `1/4` E4 green lies). These 24 single-session runs on two cloud models measure code and safety-gate correctness, not multi-week on-call team workflows. Run `pytest -q` locally to verify the template and its negative-control fault checks.
+
+### Further reading and template family
+
+- **Field Note #02:** [Harness and template benchmark write-up (with audio companion)](https://lennertvhoy.github.io/field-notes/harness-benchmark/)
+- **Full Benchmark Paper:** [StatePort Empirical Benchmark v1.0](https://lennertvhoy.github.io/StatePort-Site/papers/stateport-empirical-benchmark-v1.0.html)
+- **Raw Benchmark Repo:** [stateport-scaffolding-bench](https://github.com/lennertvhoy/stateport-scaffolding-bench) (tasks, verifiers, raw JSONL runs, and SHA-256 hash-chained `loss_ledger.jsonl`)
+- **Five-template plain-file family:**
+  - [ProjectState_Template](https://github.com/lennertvhoy/ProjectState_Template) (software project workflows and primary-journey gates)
+  - [StudyState_Template](https://github.com/lennertvhoy/StudyState_Template) (spaced-repetition study and exam preparation using FSRS-5, an open spaced-repetition algorithm)
+  - [RunbookState_Template](https://github.com/lennertvhoy/RunbookState_Template) (this repo: operational runbooks and change-safety gates)
+  - [CourseState_Template](https://github.com/lennertvhoy/CourseState_Template) (IT courses, rubrics, and hands-on coding labs)
+  - [ResearchState_Template](https://github.com/lennertvhoy/ResearchState_Template) (reproducible benchmarks and SHA-256 claim verification)
 <!-- END_BENCHMARK_AB_SECTION -->
 
 ## License
